@@ -335,11 +335,15 @@ class DependencyGraph:
         for mod, deps in self._module_dependencies.items():
             dset = set(deps)
             # Add implicit parent packages (pkg.sub → pkg)
+            # Skip if parent already has explicit forward dependency on child (re-export pattern)
             parts = mod.split(".")
             for i in range(1, len(parts)):
                 parent = ".".join(parts[:i])
                 if parent.startswith(self._pkg_prefix):
-                    dset.add(parent)
+                    # Check if parent explicitly depends on this module (re-export case)
+                    parent_deps = self._module_dependencies.get(parent, set())
+                    if mod not in parent_deps:
+                        dset.add(parent)
             adj[mod] = dset
         return adj
 
@@ -478,7 +482,11 @@ class _Scanner:
         if spec.loader is None:
             return
 
-        module = importlib.util.module_from_spec(spec)
+        try:
+            module = importlib.util.module_from_spec(spec)
+        except BaseException as e:
+            print(f"Error while creating module {spec.name} - {e}...")
+            return
         # module is already loaded
         if module.__name__ in sys.modules:
             module = sys.modules[module.__name__]
@@ -510,7 +518,10 @@ class _Scanner:
         if isinstance(package_path, pathlib.Path):
             package_path = str(package_path)
         # print(f"Scanning package {package_path} with prefix {prefix}")
-        for mod_info in pkgutil.walk_packages(package_path, prefix=prefix):
+        def _on_walk_error(name):
+            print(f"Warning: failed to import package {name}", file=sys.stderr)
+
+        for mod_info in pkgutil.walk_packages(package_path, prefix=prefix, onerror=_on_walk_error):
             if skip_packages and mod_info.ispkg:
                 continue
 

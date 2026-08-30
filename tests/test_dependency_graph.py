@@ -248,3 +248,60 @@ class TestDependencyGraph(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestImplicitParentEdges(unittest.TestCase):
+    """The adjacency graph carries explicit dependencies only.
+
+    Earlier versions synthesised an edge from every module to each of its
+    parent packages. That invents dependencies nobody wrote: `pkg.a` does not
+    import `pkg` merely by living inside it. The synthetic edges collided with
+    the very common re-export pattern -- `pkg/__init__.py` doing
+    `from .a import Thing` -- producing a `pkg -> pkg.a -> pkg` cycle that was
+    an artefact of the graph, not of the code.
+
+    v0.2.0 patched the symptom by skipping the synthetic edge when the parent
+    already depended on the child. These tests pin the stronger rule: the
+    synthetic edges are not created at all, so no such cycle can arise.
+    """
+
+    def setUp(self):
+        self.dg = DependencyGraph("test_pkg.")
+
+    def _module(self, source: str, name: str) -> Path:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+            f.write(source)
+            path = Path(f.name)
+        self.addCleanup(path.unlink)
+        self.dg.update_dependencies(path, name)
+        return path
+
+    def test_a_submodule_does_not_depend_on_its_parent_package(self):
+        self._module("import os\n", "test_pkg.a")
+
+        self.assertEqual(self.dg._build_adjacency()["test_pkg.a"], set())
+
+    def test_a_nested_submodule_does_not_depend_on_its_ancestors(self):
+        self._module("import os\n", "test_pkg.a.b.c")
+
+        adjacency = self.dg._build_adjacency()["test_pkg.a.b.c"]
+        self.assertNotIn("test_pkg.a", adjacency)
+        self.assertNotIn("test_pkg.a.b", adjacency)
+
+    def test_the_re_export_pattern_is_not_a_cycle(self):
+        """`pkg/__init__.py` re-exporting from `pkg.a` must not cycle."""
+        self._module("from test_pkg.a import Thing\n", "test_pkg")
+        self._module("class Thing: pass\n", "test_pkg.a")
+
+        offending = [
+            cycle
+            for cycle in self.dg.get_cycles()
+            if "test_pkg" in cycle and "test_pkg.a" in cycle
+        ]
+        self.assertEqual(offending, [], f"invented a cycle: {offending}")
+
+    def test_an_explicit_dependency_on_the_parent_is_still_recorded(self):
+        """Removing *synthetic* edges must not drop real ones."""
+        self._module("import test_pkg\n", "test_pkg.a")
+
+        self.assertIn("test_pkg", self.dg._build_adjacency()["test_pkg.a"])

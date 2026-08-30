@@ -9,7 +9,7 @@ reloads this module, it should create a new Reloader instance to pick up
 the newly loaded class definition.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 import abc
 import ast
@@ -69,9 +69,9 @@ def overrides(parent_class):
         for argument, argument_type in typing.get_type_hints(method).items():
             if argument in parent_types:
                 parent_type = parent_types[argument]
-                assert (
-                    argument_type == parent_type
-                ), f"{method.__name__}: {argument}: {argument_type} != {parent_type}"
+                assert argument_type == parent_type, (
+                    f"{method.__name__}: {argument}: {argument_type} != {parent_type}"
+                )
 
         return method
 
@@ -118,6 +118,15 @@ class DependencyGraph:
             # Otherwise recurse normally
             self.generic_visit(node)
 
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            """Ignore imports deferred until a function is called."""
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            """Ignore imports deferred until an async function is called."""
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            """Ignore expressions deferred until a lambda is called."""
+
         def visit_Import(self, node: ast.Import) -> None:
             self.graph._process_import_node(node, self.dependencies)
 
@@ -126,8 +135,9 @@ class DependencyGraph:
                 node, self.dependencies, self.file_path
             )
 
-    def __init__(self, pkg_prefix: str) -> None:
+    def __init__(self, pkg_prefix: str, pkg_paths: Iterable[str] = ()) -> None:
         self._pkg_prefix = pkg_prefix
+        self._pkg_paths = [pathlib.Path(p) for p in pkg_paths]
         self._module_dependencies: dict[str, set[str]] = {}
         self._reverse_dependencies: dict[str, set[str]] = {}
         self._last_scan_time: dict[str, float] = {}
@@ -158,18 +168,60 @@ class DependencyGraph:
 
     def _process_import_node(self, node: ast.Import, dependencies: set[str]) -> None:
         """Process a regular import node."""
+        # Normalise the prefix the same way _process_import_from_node does:
+        # a bare `import pkg` from inside `pkg.a` is a real dependency, but
+        # "pkg".startswith("pkg.") is False, so it used to be dropped. That
+        # went unnoticed while the adjacency graph synthesised an edge from
+        # every module to its parent package; now that it carries only
+        # explicit edges, a dropped `import pkg` is a genuinely lost one.
+        package_name = self._pkg_prefix.rstrip(".")
         for alias in node.names:
-            if alias.name and alias.name.startswith(self._pkg_prefix):
+            if alias.name and (
+                alias.name == package_name
+                or alias.name.startswith(f"{package_name}.")
+            ):
                 dependencies.add(alias.name)
 
     def _process_import_from_node(
         self, node: ast.ImportFrom, dependencies: set[str], file_path: pathlib.Path
     ) -> None:
         """Process an import-from node."""
-        if node.module and node.module.startswith(self._pkg_prefix):
-            dependencies.add(node.module)
+        package_name = self._pkg_prefix.rstrip(".")
+        if node.module and (
+            node.module == package_name or node.module.startswith(f"{package_name}.")
+        ):
+            self._add_import_from_dependencies(node.module, node.names, dependencies)
         elif node.level > 0:
             self._process_relative_import(node, dependencies, file_path)
+
+    def _add_import_from_dependencies(
+        self,
+        module_name: str,
+        imported_names: list[ast.alias],
+        dependencies: set[str],
+    ) -> None:
+        """Record child modules precisely, falling back to their exporter."""
+        for alias in imported_names:
+            child_module = f"{module_name}.{alias.name}"
+            if alias.name != "*" and self._module_exists(child_module):
+                dependencies.add(child_module)
+            else:
+                dependencies.add(module_name)
+
+    def _module_exists(self, module_name: str) -> bool:
+        """Return whether ``module_name`` is a source module in this package."""
+        package_name = self._pkg_prefix.rstrip(".")
+        if not module_name.startswith(f"{package_name}."):
+            return False
+        relative_parts = module_name[len(package_name) + 1 :].split(".")
+        for package_path in self._pkg_paths:
+            candidate = package_path.joinpath(*relative_parts)
+            if (
+                candidate.with_suffix(".py").is_file()
+                or (candidate / "__init__.py").is_file()
+            ):
+                return True
+        return False
 
     def _process_relative_import(
         self, node: ast.ImportFrom, dependencies: set[str], file_path: pathlib.Path
@@ -182,7 +234,7 @@ class DependencyGraph:
                     file_path, node.module, node.level
                 )
             ) and abs_module.startswith(self._pkg_prefix):
-                dependencies.add(abs_module)
+                self._add_import_from_dependencies(abs_module, node.names, dependencies)
         else:
             # Pure relative import: from . import something
             for alias in node.names:
@@ -209,10 +261,25 @@ class DependencyGraph:
         If `module` is None (pure relative import), treat as importing from the current package.
         """
         try:
+            package_prefix = self._pkg_prefix.rstrip(".")
             # Get the module path relative to plugin package
             # Find the plugin package root by going up from this file
             base_dir = pathlib.Path(__file__).parent.parent
-            relative_path = file_path.relative_to(base_dir)
+            relative_path = None
+
+            # Try provided package paths first
+            for path in self._pkg_paths:
+                try:
+                    relative_path = file_path.relative_to(path)
+                    break
+                except ValueError:
+                    continue
+
+            # Fallback to location-based deduction if no path matched
+            if relative_path is None:
+                # Find the plugin package root by going up from this file
+                base_dir = pathlib.Path(__file__).parent.parent
+                relative_path = file_path.relative_to(base_dir)
 
             # Calculate the parent directory based on level
             path_parts = list(relative_path.parts[:-1])  # Remove filename
@@ -227,17 +294,15 @@ class DependencyGraph:
                 # Remove the last component (the module itself) to get the package
                 package_parts = path_parts.copy()
                 if package_parts:
-                    return (
-                        f"{self._pkg_prefix}.{'.'.join(package_parts)}.{imported_name}"
-                    )
-                return f"{self._pkg_prefix}.{imported_name}"
+                    return f"{package_prefix}.{'.'.join(package_parts)}.{imported_name}"
+                return f"{package_prefix}.{imported_name}"
 
             # Add the relative module if provided
             if module:
                 path_parts.extend(module.split("."))
 
             if path_parts:
-                return f"{self._pkg_prefix}.{'.'.join(path_parts)}"
+                return f"{package_prefix}.{'.'.join(path_parts)}"
         except (ValueError, IndexError) as e:
             print(f"Failed to resolve relative import: {e}")
 
@@ -330,22 +395,11 @@ class DependencyGraph:
         return [m for m in self._topo_order if m not in skip]
 
     def _build_adjacency(self) -> dict[str, set[str]]:
-        """Return adjacency list with implicit parent-package edges."""
-        adj: dict[str, set[str]] = {}
-        for mod, deps in self._module_dependencies.items():
-            dset = set(deps)
-            # Add implicit parent packages (pkg.sub → pkg)
-            # Skip if parent already has explicit forward dependency on child (re-export pattern)
-            parts = mod.split(".")
-            for i in range(1, len(parts)):
-                parent = ".".join(parts[:i])
-                if parent.startswith(self._pkg_prefix):
-                    # Check if parent explicitly depends on this module (re-export case)
-                    parent_deps = self._module_dependencies.get(parent, set())
-                    if mod not in parent_deps:
-                        dset.add(parent)
-            adj[mod] = dset
-        return adj
+        """Return the explicit, reload-time module dependency graph."""
+        return {
+            module_name: set(dependencies)
+            for module_name, dependencies in self._module_dependencies.items()
+        }
 
     def _recompute_graph_info(self):
         if not self._dirty:
@@ -472,8 +526,34 @@ class DependencyGraph:
             del self._reverse_dependencies[module_name]
 
 
-class _Scanner:
+class Scanner:
     """Module scanner that loads and discovers all modules in a package."""
+
+    @staticmethod
+    def _discard_stale_unchecked_bytecode(
+        spec: importlib.machinery.ModuleSpec,
+    ) -> bool:
+        """Remove unchecked hash bytecode that does not match its source."""
+        if not spec.origin or not spec.cached or not spec.origin.endswith(".py"):
+            return False
+        source_path = pathlib.Path(spec.origin)
+        cached_path = pathlib.Path(spec.cached)
+        try:
+            with cached_path.open("rb") as cache_file:
+                header = cache_file.read(16)
+            if len(header) != 16 or header[:4] != importlib.util.MAGIC_NUMBER:
+                return False
+            flags = int.from_bytes(header[4:8], "little")
+            if flags != 0x01:
+                return False
+            source_hash = importlib.util.source_hash(source_path.read_bytes())
+            if header[8:16] == source_hash:
+                return False
+            cached_path.unlink()
+        except OSError:
+            return False
+        print(f"Discarded stale unchecked bytecode for {spec.name}: {cached_path}")
+        return True
 
     @classmethod
     def _load_module(
@@ -485,7 +565,10 @@ class _Scanner:
         try:
             module = importlib.util.module_from_spec(spec)
         except BaseException as e:
-            print(f"Error while creating module {spec.name} - {e}...")
+            print(
+                f"Error while creating module {spec.name} - {e}\n{traceback.format_exc()}",
+                file=sys.stderr,
+            )
             return
         # module is already loaded
         if module.__name__ in sys.modules:
@@ -504,6 +587,18 @@ class _Scanner:
                 )
                 return
 
+        # Bind the module as an attribute of its parent package. Python's
+        # normal import machinery does this inside _find_and_load_unlocked(),
+        # but loader.exec_module() does not.
+        parent_name, _, child_name = module.__name__.rpartition(".")
+        if parent_name and child_name:
+            parent = sys.modules.get(parent_name)
+            if parent is not None:
+                try:
+                    setattr(parent, child_name, module)
+                except (AttributeError, TypeError):
+                    pass
+
         if callback is not None:
             callback(module)
 
@@ -514,27 +609,126 @@ class _Scanner:
         prefix: str,
         callback=None,
         skip_packages: bool = False,
-    ):
+        skip_prefixes: Sequence[str] = (),
+        load_new_modules: bool = True,
+    ) -> dict[str, importlib.machinery.ModuleSpec]:
         if isinstance(package_path, pathlib.Path):
             package_path = str(package_path)
+
         # print(f"Scanning package {package_path} with prefix {prefix}")
         def _on_walk_error(name):
             print(f"Warning: failed to import package {name}", file=sys.stderr)
 
-        for mod_info in pkgutil.walk_packages(package_path, prefix=prefix, onerror=_on_walk_error):
+        discovered: dict[str, importlib.machinery.ModuleSpec] = {}
+        for mod_info in pkgutil.walk_packages(
+            package_path, prefix=prefix, onerror=_on_walk_error
+        ):
+            if any(
+                mod_info.name.startswith(skip_prefix) for skip_prefix in skip_prefixes
+            ):
+                continue
+
             if skip_packages and mod_info.ispkg:
                 continue
 
-            # Always attempt to load the module, *including* packages, so that
-            # every discovered module becomes visible in ``sys.modules``. This
-            # guarantees that later dependency-aware reloading sees brand-new
-            # additions on disk even if they have never been imported before.
+            # Normal scans load every module, including packages. Hot reload
+            # can instead defer new modules until their updated dependencies
+            # have been reloaded in graph order.
 
             spec = mod_info.module_finder.find_spec(mod_info.name, None)
             if spec is None:
                 continue
 
+            cls._discard_stale_unchecked_bytecode(spec)
+            discovered[spec.name] = spec
+            if not load_new_modules and spec.name not in sys.modules:
+                continue
+
             cls._load_module(spec, callback)
+
+        return discovered
+
+
+def _evict_module_names(module_names: Iterable[str]) -> tuple[str, ...]:
+    evicted = tuple(
+        sorted(
+            set(module_names),
+            key=lambda module_name: (module_name.count("."), module_name),
+            reverse=True,
+        )
+    )
+    evicted_names = frozenset(evicted)
+    for module_name in evicted:
+        module = sys.modules.get(module_name)
+        parent_name, separator, child_name = module_name.rpartition(".")
+        if separator and parent_name not in evicted_names:
+            parent = sys.modules.get(parent_name)
+            if parent is not None and getattr(parent, child_name, None) is module:
+                try:
+                    delattr(parent, child_name)
+                except (AttributeError, TypeError):
+                    pass
+        sys.modules.pop(module_name, None)
+    if evicted:
+        importlib.invalidate_caches()
+    return evicted
+
+
+def _discard_modules_outside_package_paths(
+    *,
+    base_package: str,
+    package_paths: Iterable[str],
+    skip_prefixes: tuple[str, ...],
+) -> list[str]:
+    """Remove loaded children that belong to a different package checkout."""
+    roots = tuple(pathlib.Path(path).resolve() for path in package_paths)
+
+    def belongs_to_current_checkout(module: types.ModuleType) -> bool:
+        module_file = getattr(module, "__file__", None)
+        if module_file is not None:
+            path = pathlib.Path(module_file).resolve()
+            return any(path.is_relative_to(root) for root in roots)
+
+        module_paths = getattr(module, "__path__", None)
+        if module_paths is None:
+            return True
+        return any(
+            pathlib.Path(path).resolve().is_relative_to(root)
+            for path in module_paths
+            for root in roots
+        )
+
+    stale_names = [
+        name
+        for name, module in sys.modules.items()
+        if name.startswith(base_package + ".")
+        and module is not None
+        and not any(name.startswith(prefix) for prefix in skip_prefixes)
+        and not belongs_to_current_checkout(module)
+    ]
+
+    _evict_module_names(stale_names)
+
+    return sorted(stale_names)
+
+
+def evict_module_prefixes(prefixes: Iterable[str]) -> tuple[str, ...]:
+    """Remove exact module trees so they cold-import after a core reload.
+
+    Prefix matching respects module boundaries: ``company.ext`` owns that
+    module and its descendants, but never ``company.extension``.  Preserved
+    parent packages also lose stale child attributes that would otherwise let
+    ``from company import ext`` recover the evicted module object.
+    """
+    owned_prefixes = tuple(dict.fromkeys(prefixes))
+    return _evict_module_names(
+        module_name
+        for module_name in tuple(sys.modules)
+        if any(
+            module_name == prefix or module_name.startswith(prefix + ".")
+            for prefix in owned_prefixes
+        )
+    )
 
 
 def _reload_package_with_graph(
@@ -569,20 +763,35 @@ def _reload_package_with_graph(
     that relies on them. Modules whose names match skip_prefixes are excluded
     from reloading.
     """
+    pkg_path = tuple(pkg_path)
+    stale_modules = _discard_modules_outside_package_paths(
+        base_package=base_package,
+        package_paths=pkg_path,
+        skip_prefixes=skip_prefixes,
+    )
+    if stale_modules:
+        print(
+            f"[{base_package}][reload] discarded modules loaded from a different "
+            f"package root: {', '.join(stale_modules)}"
+        )
+    importlib.invalidate_caches()
+
     # Build dependency graph
-    dg = DependencyGraph(base_package + ".")
+    dg = DependencyGraph(base_package + ".", pkg_paths=pkg_path)
 
-    # Scan and discover all modules in the package
-    def update_deps(module):
-        if file_path := getattr(module, "__file__", None):
-            dg.update_dependencies(file_path, module.__name__)
-
-    _Scanner.scan(
+    # Discover source modules without executing previously unloaded consumers.
+    # A new consumer may import a symbol that exists only in the dependency's
+    # updated source; executing it here would still see the old module object.
+    discovered_specs = Scanner.scan(
         pkg_path,
         base_package + ".",
-        callback=update_deps,
         skip_packages=False,
+        skip_prefixes=skip_prefixes,
+        load_new_modules=False,
     )
+    for name, spec in discovered_specs.items():
+        if file_path := spec.origin:
+            dg.update_dependencies(file_path, name)
 
     # Get topological order, skipping specified prefixes
     skip_set = set(
@@ -603,11 +812,13 @@ def _reload_package_with_graph(
 
     # Reload all modules in dependency order
     for name in order:
-        if name not in sys.modules:
-            continue
         try:
-            print(f"Reloading {name} ...")
-            importlib.reload(sys.modules[name])
+            if name in sys.modules:
+                print(f"Reloading {name} ...")
+                importlib.reload(sys.modules[name])
+            elif spec := discovered_specs.get(name):
+                print(f"Loading {name} ...")
+                Scanner._load_module(spec, callback=None)
         except ModuleNotFoundError as e:
             if suppress_errors:
                 print(f"[{base_package}][reload] suppressed {e}")
@@ -723,8 +934,8 @@ class Reloader:
         self.skip = tuple(skip_prefixes)
         self.priority = tuple(priority_prefixes)
         self.suppress = suppress_errors
-        self._dg = DependencyGraph(base_package + ".")
-        self._scanner = _Scanner
+        self._dg = DependencyGraph(base_package + ".", pkg_paths=pkg_path)
+        self._scanner = Scanner
 
     def scan(self):
         """Scan all modules in the package and update dependency graph."""
@@ -806,7 +1017,6 @@ class Reloader:
 
 
 class Plugin(abc.ABC):
-
     @abc.abstractmethod
     def init(self): ...
 
@@ -820,7 +1030,6 @@ class Plugin(abc.ABC):
 
 
 class LateInitPlugin(Plugin):
-
     def __init__(self, hook_cls: "idaapi.UI_Hooks", skip_code: int, ok_code: int):
         super().__init__()
         self._skip_code = skip_code
@@ -883,16 +1092,17 @@ class ReloadablePluginBase(LateInitPlugin):
     @contextlib.contextmanager
     def plugin_setup_reload(self):
         """Hot-reload the plugin core."""
-        # Unload existing plugin if loaded
-        if self.plugin.is_loaded():
-            self.unregister_reload_action()
-            self.term()
-            self.plugin = self._import_plugin_cls()
-            self.plugin.reset()
+        self.unregister_reload_action()
+        if self.plugin.is_loaded() and hasattr(self.plugin, "unload"):
+            self.plugin.unload()
 
         yield
 
-        # Re-register action and load plugin
+        # Construct only after the caller has rebuilt its package.  Creating
+        # the replacement before ``yield`` leaves it bound to the old class
+        # generation even though its modules are reloaded underneath it.
+        self.plugin = self._import_plugin_cls()
+        self.plugin.reset()
         self.register_reload_action()
         print(f"{self.global_name} reloading...")
         self.add_plugin_to_console()
@@ -900,3 +1110,9 @@ class ReloadablePluginBase(LateInitPlugin):
 
     @abc.abstractmethod
     def reload(self): ...
+
+    @abc.abstractmethod
+    def register_reload_action(self): ...
+
+    @abc.abstractmethod
+    def unregister_reload_action(self): ...
